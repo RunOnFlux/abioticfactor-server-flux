@@ -78,7 +78,7 @@ Measured `docker stop` after an autosave: 2.9 s, exit 0, and the next start load
 `flux-abiotic status` (state, generation, world, ports, build, players via A2S, pending restart/restore),
 `settings` / `set-settings '<json>'` / `set-sandbox '<json>'`, `worlds`, `use-world`, `delete-world`,
 `import-world <zip> <name>` (a PC save's world folder, zipped, into a new name), `export-world`,
-`admins` / `set-admins`, `players`, `backups`, `backup`, `restore <name>`, `restart`. States: `updating`,
+`admins` / `set-admins` / `set-banned`, `join-password`, `players`, `backups`, `backup`, `restore <name>`, `restart`. States: `updating`,
 `starting`, `running`, `restarting`, `needs-fix` (message names the variable), `crashed`, `stopped`.
 The game log is `/mnt/abiotic/server/flux-logs/current.log`; the container's stdout carries it too (without
 the per-actor and EOS noise). Ready = the server answers A2S_INFO on the query port.
@@ -150,4 +150,5 @@ so they are the first thing to check with a real group.
 
 ## Versions
 
+- 1.1.0 (2026-10-27): the world guard (a world this server had that is missing is waited for 5 minutes, `FLUX_WORLD_SYNC_GRACE_SECONDS`, then put back from the newest backup that has it, or the start waits: the game no longer makes a new world over it on a half-synced volume); `join-password` (the password the server really uses, for the hub's connect card); `set-banned` (the banned list); `lastRestore` in `status` (a restore that failed says so); an import removes its upload on every path.
 - 1.0.0 (2026-10-24): first release.

@@ -259,6 +259,31 @@ log_follower() {
   done < <(tail -n 0 -F "$1" 2>/dev/null)
 }
 
+# Before every start, the world guard (fluxabiotic.py world-guard): never start the game on a world
+# this server had that is missing, which on a half-synced volume would make a new one and sync it
+# over the real one. A missing world is waited for, then put back from a backup; with none the start
+# waits (state updating, the reason in the message), checking every 30 s. Returns 1 when stopping.
+guard_world() {
+  local line out rc said=""
+  while true; do
+    out="$(abiotic world-guard 2>&1)"
+    rc=$?
+    while IFS= read -r line; do
+      [ -n "${line}" ] && [[ "${line}" == "# "* ]] && flux_log "world: ${line#\# }"
+    done <<<"${out}"
+    [ "${rc}" = "0" ] && return 0
+    line="$(grep -v '^# ' <<<"${out}" | tail -1)"
+    if [ "${said}" != "${line}" ]; then
+      flux_log "WARN ${line}"
+      said="${line}"
+    fi
+    abiotic state updating "${line}"
+    sleep 30 &
+    wait $!
+    [ "${terminating}" = "1" ] && return 1
+  done
+}
+
 start_generation() {
   local line current
   local -a args=()
@@ -272,6 +297,7 @@ start_generation() {
   [ "${terminating}" = "1" ] && return 2
   # A restore the panel asked for, before anything reads the server's files.
   while IFS= read -r line; do flux_log "restore: ${line#\# }"; done < <(abiotic do-restore 2>&1)
+  guard_world || return 2
   backup_world "start"
 
   local applied

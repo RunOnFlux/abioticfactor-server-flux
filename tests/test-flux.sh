@@ -280,6 +280,50 @@ import sys, struct; sys.path.insert(0, "scripts"); import fluxabiotic
 body = b"\x44\x01" + b"\x00Ana\x00" + struct.pack("<lf", 0, 120.5)
 print(",".join("%s:%d" % (p["name"], p["seconds"]) for p in fluxabiotic.parse_players(body)))')"
 
+# --- the join password, bans, a refused import, the restore's answer, the world guard -----------
+g="${tmp}/gdata"; gs="${tmp}/gserver"
+mkdir -p "${gs}/steamapps"
+cp "${tmp}/manifest.acf" "${gs}/steamapps/appmanifest_2857200.acf"
+ga() { abiotic FLUX_DATA_DIR="${g}" FLUX_SERVER_DIR="${gs}" "$@"; }
+gworld() { mkdir -p "${g}/SaveGames/Server/Worlds/$1"; echo save >"${g}/SaveGames/Server/Worlds/$1/WorldSave_Facility.sav"; }
+ga apply >/dev/null
+ga set-settings '{"password":"crewpass"}' >/dev/null
+check "join-password is the one the server uses" "crewpass" "$(ga join-password | jget joinPassword)"
+ga set-admins '{"admins":[{"id":"76561198000000001","name":"Ann"}]}' >/dev/null
+check "set-banned writes the list" "76561198000000002" "$(ga set-banned '{"banned":["76561198000000002"]}' | jget banned.0)"
+check "and keeps the moderators" "76561198000000001" "$(ga admins | jget admins.0.id)"
+check "unban is an empty list" "0" "$(ga set-banned '{"banned":[]}' | python3 -c 'import json,sys;print(len(json.load(sys.stdin)["banned"]))')"
+check "a bad SteamID is refused" "1" "$(status ga set-banned '{"banned":["nope"]}')"
+mkdir -p "${g}/flux/uploads"
+echo notazip >"${g}/flux/uploads/1-bad.zip"
+check "a refused import is refused" "1" "$(status ga import-world "${g}/flux/uploads/1-bad.zip" Imp)"
+check "and its upload is not kept" "1" "$(status test -e "${g}/flux/uploads/1-bad.zip")"
+ga set-settings '{"world":"Guard"}' >/dev/null
+gworld Guard
+check "a world with a save starts" "0" "$(status ga world-guard)"
+check "and is remembered" "1" "$(grep -c Guard "${g}/flux/worlds-seen.json")"
+ga backup first force >/dev/null
+rm -rf "${g}/SaveGames/Server/Worlds/Guard"
+check "a world this server had, now missing, waits for the sync" "3" "$(status ga world-guard)"
+check "and says so" "1" "$(ga world-guard | grep -c 'Waiting for it to sync')"
+check "after the grace a backup puts it back" "0" "$(status ga FLUX_WORLD_SYNC_GRACE_SECONDS=0 world-guard)"
+check "and the save is there again" "0" "$(status test -f "${g}/SaveGames/Server/Worlds/Guard/WorldSave_Facility.sav")"
+ga use-world Fresh >/dev/null
+check "a new world asked for on purpose is let through" "0" "$(status ga world-guard)"
+ga use-world Guard >/dev/null
+check "a world never seen, with no backup, is a first start" "0" "$(status ga world-guard)"
+rm -rf "${g}/SaveGames/Server/Worlds/Guard" "${g}/flux/backups"
+ga use-world Guard >/dev/null
+gworld Guard
+ga world-guard >/dev/null
+rm -rf "${g}/SaveGames/Server/Worlds/Guard"
+check "missing, seen, no backup: it does not start (and says what to do)" "3" "$(status ga FLUX_WORLD_SYNC_GRACE_SECONDS=0 world-guard)"
+check "a restore that fails is recorded" "0" "$(
+  gworld Guard; ga backup second force >/dev/null; b="$(basename "$(find "${g}/flux/backups" -name '*-abiotic.tar.gz' | head -1)")"
+  [ -z "${b}" ] && { echo 1; exit; }
+  echo broken >"${g}/flux/backups/${b}"; ga restore "${b}" >/dev/null; ga do-restore >/dev/null 2>&1
+  [ "$(ga status | jget lastRestore.ok)" = "False" ] && echo 0 || echo 1)"
+
 # --- flux.log: local, rotated, migrated; the start-up banner -------------------------------------
 lt="$(mktemp -d)"
 rule='====================================================================='

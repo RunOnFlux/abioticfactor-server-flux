@@ -76,6 +76,11 @@ ENV_APPLIED_FILE = os.path.join(STATE_DIR, "env-applied.json")
 BACKUP_DIR = os.environ.get("FLUX_BACKUP_DIR", os.path.join(STATE_DIR, "backups"))
 BACKUP_INDEX = os.path.join(BACKUP_DIR, "index.json")
 RESTORE_FILE = os.path.join(STATE_DIR, "restore-pending.json")
+LAST_RESTORE_FILE = os.path.join(STATE_DIR, "last-restore.json")
+WORLDS_SEEN = os.path.join(STATE_DIR, "worlds-seen.json")
+# On the install volume (local, never synced): a counter on the synced one would count for both nodes.
+WORLD_MISSING = os.path.join(SERVER_DIR, "flux-world-missing.json")
+WORLD_SYNC_GRACE = int(os.environ.get("FLUX_WORLD_SYNC_GRACE_SECONDS", "300"))
 UPDATE_TARGET_FILE = os.path.join(STATE_DIR, "update-target.json")
 UPDATE_FAILED_FILE = os.path.join(STATE_DIR, "update-failed.json")
 UPDATE_FAILED_SKIP = 6 * 3600
@@ -817,6 +822,8 @@ def cmd_use_world(args):
     settings, _ = load_settings()
     settings["world"] = name
     write_json(SETTINGS_FILE, settings)
+    if not world_has_save(name):
+        mark_world_seen(name, new_world=True)  # asked for on purpose: the world guard lets it through
     out({"ok": True, "world": name, "exists": os.path.isdir(world_dir(name)), "restartNeeded": True})
 
 
@@ -835,6 +842,10 @@ def cmd_delete_world(args):
         os.remove(sandbox_file(name))
     except OSError:
         pass
+    seen = read_json(WORLDS_SEEN, {})
+    if isinstance(seen, dict) and name in seen:
+        del seen[name]
+        write_json(WORLDS_SEEN, seen, indent=None)
     out({"ok": True, "world": name})
 
 
@@ -855,7 +866,26 @@ def _safe_members(z):
     return members
 
 
+def drop_upload(src):
+    """An upload is not kept once it has been tried: it sits on the synced volume (up to 1 GB)."""
+    uploads = os.path.realpath(os.path.join(STATE_DIR, "uploads"))
+    real = os.path.realpath(src)
+    if real.startswith(uploads + os.sep):
+        try:
+            os.remove(real)
+        except OSError:
+            pass
+
+
 def cmd_import_world(args):
+    try:
+        import_world(args)
+    finally:
+        if args:
+            drop_upload(args[0])
+
+
+def import_world(args):
     if len(args) < 2:
         fail("usage: import-world <zip> <name>", 64)
     src, name = args[0], args[1]
@@ -1030,6 +1060,37 @@ def cmd_set_admins(args):
     out({"ok": True, "admins": mods, "restartNeeded": True})
 
 
+def cmd_set_banned(args):
+    if not args:
+        fail("usage: set-banned '<json>'", 64)
+    try:
+        data = json.loads(args[0])
+    except ValueError:
+        fail("the banned list is not JSON")
+    items = data.get("banned") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        fail('expected {"banned": [...]}')
+    banned, bad = [], []
+    for item in items:
+        sid = steam_id(item.get("id") if isinstance(item, dict) else item)
+        if not sid:
+            bad.append(str(item))
+        elif sid not in banned:
+            banned.append(sid)
+    if bad:
+        fail(f"Not a SteamID64: {', '.join(bad)}")
+    mods, _old = read_admin_file()
+    write_admin_file(mods, banned)
+    out({"ok": True, "banned": banned, "restartNeeded": True})
+
+
+def cmd_join_password(_args):
+    """What the panel shows players: the password the server really uses (settings.json), which the
+    deployment's environment only seeds."""
+    settings, _ = load_settings()
+    out({"joinPassword": str(settings["password"] or "")})
+
+
 # ------------------------------------------------------------------------------------------------
 # Status
 # ------------------------------------------------------------------------------------------------
@@ -1072,6 +1133,7 @@ def cmd_status(_args):
         "updateWaiting": state.get("updateWaiting"),
         "restartPending": os.path.exists(RESTART_MARKER),
         "restorePending": os.path.exists(RESTORE_FILE),
+        "lastRestore": read_json(LAST_RESTORE_FILE),
         "lastBackup": (list_backups() or [{}])[0].get("time"),
     }
     out(result)
@@ -1204,6 +1266,7 @@ def cmd_do_restore(_args):
     path = os.path.join(BACKUP_DIR, name)
     if not BACKUP_NAME_RE.match(name) or not os.path.isfile(path):
         print(f"# WARN the backup to restore is gone: {name}")
+        write_json(LAST_RESTORE_FILE, {"name": name, "ok": False, "error": "that backup is gone", "time": int(time.time())})
         return
     for line in make_backup(f"before restoring {name}", force=True):
         print(line)
@@ -1227,10 +1290,117 @@ def cmd_do_restore(_args):
         if os.path.isfile(os.path.join(restored, "Admin.ini")):
             shutil.copyfile(os.path.join(restored, "Admin.ini"), ADMIN_FILE)
         print(f"# restored {name}")
+        write_json(LAST_RESTORE_FILE, {"name": name, "ok": True, "error": None, "time": int(time.time())})
     except (OSError, ValueError, tarfile.TarError) as e:
         print(f"# WARN the restore of {name} failed: {e}")
+        write_json(LAST_RESTORE_FILE, {"name": name, "ok": False, "error": str(e)[:200], "time": int(time.time())})
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------------------------------------
+# The world guard
+# ------------------------------------------------------------------------------------------------
+
+def world_has_save(name):
+    d = world_dir(name)
+    try:
+        return any(f.startswith("WorldSave_") and f.endswith(".sav") for f in os.listdir(d))
+    except OSError:
+        return False
+
+
+def mark_world_seen(name, new_world=False):
+    seen = read_json(WORLDS_SEEN, {})
+    seen = seen if isinstance(seen, dict) else {}
+    seen[name] = {"newWorld": True} if new_world else {"seen": int(time.time())}
+    write_json(WORLDS_SEEN, seen, indent=None)
+
+
+def restore_one_world(name, backup):
+    """Puts back one world from a backup, and nothing else of it."""
+    tmp = tempfile.mkdtemp(dir=DATA_DIR, prefix=".flux-world-")
+    prefix = f"Server/Worlds/{name}/"
+    try:
+        with tarfile.open(os.path.join(BACKUP_DIR, backup)) as t:
+            members = []
+            for member in t.getmembers():
+                if not member.name.startswith(prefix):
+                    continue
+                if member.name.startswith("/") or ".." in member.name.split("/") or not (member.isfile() or member.isdir()):
+                    raise ValueError(f"unsafe path {member.name}")
+                members.append(member)
+            t.extractall(tmp, members=members)  # noqa: S202 - every member checked above
+        src = os.path.join(tmp, "Server", "Worlds", name)
+        if not os.path.isdir(src):
+            raise ValueError("the backup has no such world")
+        os.makedirs(WORLDS_DIR, exist_ok=True)
+        if os.path.isdir(world_dir(name)):
+            aside = os.path.join(STATE_DIR, "unsaved-worlds", f"{name}-{int(time.time())}")
+            os.makedirs(os.path.dirname(aside), exist_ok=True)
+            shutil.move(world_dir(name), aside)
+        shutil.move(src, world_dir(name))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def cmd_world_guard(_args):
+    """Before every start. Exit 0: start the game (the world is there, was put back from a backup, or
+    is new on purpose or for the first time). Exit 3: do not start yet, the reason is the last line.
+
+    Flux runs the app on two nodes with the data volume synced. A node can start on a volume whose
+    world has not arrived, and the game then makes a new world without a word, which syncs over
+    the real one."""
+    name = active_world()
+    seen = read_json(WORLDS_SEEN, {})
+    entry = (seen.get(name) if isinstance(seen, dict) else None) or {}
+    if world_has_save(name):
+        mark_world_seen(name)
+        try:
+            os.remove(WORLD_MISSING)
+        except OSError:
+            pass
+        return
+    if entry.get("newWorld"):
+        print(f"# {name} is a new world, as the panel asked: the game makes it")
+        return
+    evidence = []
+    if entry.get("seen"):
+        evidence.append(f"this server ran it ({time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(entry['seen']))})")
+    with_world = [r for r in list_backups() if name in r["worlds"]]
+    if with_world:
+        evidence.append(f"{len(with_world)} backup(s) have it")
+    folder = world_dir(name)
+    leftovers = [f for f in (os.listdir(folder) if os.path.isdir(folder) else []) if not f.startswith(".")]
+    if leftovers:
+        evidence.append(f"its folder has {', '.join(sorted(leftovers)[:4])} but no save")
+    if not evidence:
+        return  # a first start: the game makes the world
+    if WORLD_SYNC_GRACE > 0 and not leftovers:
+        missing = read_json(WORLD_MISSING, {})
+        missing = missing if isinstance(missing, dict) else {}
+        since = missing.get(name)
+        if not isinstance(since, (int, float)):
+            since = time.time()
+            missing[name] = since
+            write_json(WORLD_MISSING, missing, indent=None)
+        left = int(WORLD_SYNC_GRACE - (time.time() - since))
+        if left > 0:
+            print(f"The world {name} is missing on this node, but this server had it ({'; '.join(evidence)}). "
+                  f"Waiting for it to sync before putting a backup back (about {max(1, (left + 59) // 60)} min).")
+            sys.exit(3)
+    if with_world:
+        try:
+            restore_one_world(name, with_world[0]["name"])
+        except (OSError, ValueError, tarfile.TarError) as e:
+            print(f"The world {name} is missing and the backup {with_world[0]['name']} could not be put back ({e}). "
+                  "Restore a backup from the Backups tab, or switch to another world.")
+            sys.exit(3)
+        print(f"# the world {name} was missing: restored the newest backup that has it, {with_world[0]['name']}")
+        return
+    print(f"The world {name} is missing on this node and no backup has it ({'; '.join(evidence)}). "
+          "Not starting, so the game does not make a new world over it. Switch to another world or a new name in the Worlds tab.")
+    sys.exit(3)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -1314,7 +1484,8 @@ COMMANDS = {
     "restore": cmd_restore, "backup": cmd_backup, "do-restore": cmd_do_restore,
     "update-target": cmd_update_target, "update-check": cmd_update_check,
     "update-skip": cmd_update_skip, "players": cmd_players, "ready": cmd_ready,
-    "saved-quiet": cmd_saved_quiet,
+    "saved-quiet": cmd_saved_quiet, "set-banned": cmd_set_banned, "join-password": cmd_join_password,
+    "world-guard": cmd_world_guard,
 }
 
 
