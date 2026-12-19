@@ -111,20 +111,27 @@ ensure_prefix() {
 }
 
 update_server() {
-  local attempt validate
+  local attempt validate seen fresh=0 refused acf="${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf"
   if flux_truthy "${SKIP_UPDATE:-}" && [ -f "${s}/${FLUX_GAME_EXE}" ]; then
     flux_log "SKIP_UPDATE is set: not updating the server files"
     return 0
   fi
   abiotic state updating "Downloading the server from Steam"
   flux_log "updating the server from Steam (app ${FLUX_STEAM_APP}, Windows build)"
+  if ! flux_link_depotcache "${FLUX_STEAM_HOME}/depotcache" "${s}/flux-steam/depotcache"; then
+    flux_log "WARN could not keep SteamCMD's depotcache on the install volume"
+  fi
+  # A stop in the middle of a fresh install leaves the old build's record only as .pre-fresh.
+  [ ! -f "${acf}" ] && [ -f "${acf}.pre-fresh" ] && [ -f "${s}/${FLUX_GAME_EXE}" ] && cp -f "${acf}.pre-fresh" "${acf}"
   # No `validate` on the first attempt: it re-hashes the whole 3.4 GB install on every start. An
   # install that is actually broken fails the first attempt, and every retry validates.
   validate=""
   for attempt in 1 2 3 4 5; do
+    [ "${terminating}" = "1" ] && break
     # app_info_update first: a fresh SteamCMD answers "Missing configuration" to the very first
     # app_update of this app (measured 2026-10-24) and stops; the next attempt works. That error is
     # retried at once WITHOUT validate (validate re-hashes the whole 3 GB install).
+    seen="$(flux_file_size "${FLUX_STEAM_CONTENT_LOG}")"
     # shellcheck disable=SC2086  # validate is "" or "validate"
     steamcmd +@sSteamCmdForcePlatformType windows +force_install_dir "${s}" +login anonymous \
       +app_info_update 1 +app_update "${FLUX_STEAM_APP}" ${validate} +quit \
@@ -132,17 +139,36 @@ update_server() {
     wait $!
     # "fully installed" after a download, "already up to date" otherwise.
     if [ -f "${s}/${FLUX_GAME_EXE}" ] && grep -qE "fully installed|already up to date" /tmp/steamcmd.log; then
-      flux_log "server build $(flux_installed_build "${s}/steamapps/appmanifest_${FLUX_STEAM_APP}.acf")"
+      rm -f "${acf}.pre-fresh"
+      flux_log "server build $(flux_installed_build "${acf}")"
       return 0
     fi
-    [ "${terminating}" = "1" ] && return 1
-    if ! grep -aq "Missing configuration" /tmp/steamcmd.log; then
+    [ "${terminating}" = "1" ] && break
+    if grep -aqE "state is 0x6( |$)" /tmp/steamcmd.log && [ "${fresh}" = "0" ] && [ -f "${acf}" ]; then
+      # An update from build A to B needs A's depot manifests (the depotcache, kept on this volume
+      # above). When they are gone Steam does not hand an old manifest to an anonymous login, and
+      # neither a retry nor validate gets past it: only an install over the top without A's record
+      # does. Once per update.
+      refused=""
+      if tail -c +"$((seen + 1))" "${FLUX_STEAM_CONTENT_LOG}" 2>/dev/null | flux_manifest_denied "${FLUX_STEAM_APP}"; then
+        refused=" (Steam refused the manifest of build $(flux_installed_build "${acf}"))"
+      fi
+      fresh=1
+      validate=""
+      [ -f "${acf}.pre-fresh" ] || cp -f "${acf}" "${acf}.pre-fresh"
+      rm -rf "${acf}" "${s}/steamapps/downloading" "${s}/steamapps/temp"
+      flux_log "WARN the installed build cannot be updated${refused}; updating as a new install over its files"
+    elif ! grep -aq "Missing configuration" /tmp/steamcmd.log; then
       validate="validate"
     fi
     flux_log "WARN steamcmd failed (attempt ${attempt}/5): $(grep -aE 'ERROR|Error|error' /tmp/steamcmd.log | tail -2 | tr '\n' ' ')retrying in 5s${validate:+ with validate}"
     sleep 5 &
     wait $!
   done
+  # The install over the top did not finish: put the old build's record back, so the update
+  # watcher still knows which build is running.
+  [ "${fresh}" = "1" ] && [ -f "${acf}.pre-fresh" ] && cp -f "${acf}.pre-fresh" "${acf}"
+  [ "${terminating}" = "1" ] && return 1
   if [ -f "${s}/${FLUX_GAME_EXE}" ]; then
     flux_log "WARN could not update from Steam; starting the build already installed"
     return 0

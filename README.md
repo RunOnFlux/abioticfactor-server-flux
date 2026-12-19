@@ -9,6 +9,9 @@ the Forest images), **with no virtual display**: the server does not need one. B
 (`fluxabiotic.py`) holds every decision about the game's files and is the hub's CLI.
 
 - SteamCMD update of the Windows build on every start (anonymous), retried when a fresh SteamCMD says "Missing configuration".
+  SteamCMD's depot cache is kept on the install volume (`flux-steam/depotcache`): it holds the installed build's manifest,
+  which an update starts from and which Steam refuses an anonymous login once a newer build is public. An update that
+  still ends `state is 0x6` is done once as a new install over the installed files.
 - The launch line, `Admin.ini` and the world's sandbox options written from the environment and the hub's panel.
 - **The server cannot be told to save** (see "The stop"): it autosaves every 5 minutes; a stop waits for an autosave in progress and ends it in about 3 s.
 - Crash restart in place (5 in an hour, then exit 42), game-update following, optional daily restart.
@@ -150,5 +153,9 @@ so they are the first thing to check with a real group.
 
 ## Versions
 
+- 1.1.1 (2026-12-19): game updates install again. SteamCMD's depotcache is on the install volume
+  (`flux-steam/depotcache`), so a new container still has the installed build's manifest. An install whose update ends
+  `state is 0x6` (Steam refuses an old build's manifest to an anonymous login) is updated once as a new install over its
+  files; its `appmanifest` is kept as `.pre-fresh` and put back if that does not finish, a stop included.
 - 1.1.0 (2026-10-27): the world guard (a world this server had that is missing is waited for 5 minutes, `FLUX_WORLD_SYNC_GRACE_SECONDS`, then put back from the newest backup that has it, or the start waits: the game no longer makes a new world over it on a half-synced volume); `join-password` (the password the server really uses, for the hub's connect card); `set-banned` (the banned list); `lastRestore` in `status` (a restore that failed says so); an import removes its upload on every path.
 - 1.0.0 (2026-10-24): first release.
