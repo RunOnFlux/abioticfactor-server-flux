@@ -209,8 +209,8 @@ start_once() {
   wait_for '! kill -0 '"${pid}"' 2>/dev/null' 20
 }
 acf="${srv}/steamapps/appmanifest_2857200.acf"
-check "SteamCMD's depot cache is on the install volume" "${srv}/flux-depotcache" "$(readlink "${HOME}/.local/share/Steam/depotcache")"
-check "with the installed build's manifest" "0" "$(status test -f "${srv}/flux-depotcache/2857201_100.manifest")"
+check "SteamCMD's depot cache is on the install volume" "${srv}/flux-steam/depotcache" "$(readlink "${HOME}/.local/share/Steam/depotcache")"
+check "with the installed build's manifest" "0" "$(status test -f "${srv}/flux-steam/depotcache/2857201_100.manifest")"
 # A new container (SteamCMD's own folder starts empty) and a new build on Steam.
 rm -rf "${HOME}/.local/share/Steam/depotcache"
 echo 200 >/tmp/standin-build
@@ -219,17 +219,17 @@ start_once /tmp/entry3.log
 check "a new container updates from the kept cache" "200" "$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}")"
 check "in one SteamCMD call" "1" "$(wc -l </tmp/steamcmd-calls)"
 # An install whose cache is gone: Steam refuses its manifest, and the update goes on without it.
-rm -f "${srv}/flux-depotcache"/*
+rm -f "${srv}/flux-steam/depotcache"/*
 echo 300 >/tmp/standin-build
 : >/tmp/steamcmd-calls
 start_once /tmp/entry4.log
 check "an install without its cached manifest still updates" "300" "$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}")"
 check "on the second call" "2" "$(wc -l </tmp/steamcmd-calls)"
 check "which does not validate" "0" "$(grep -c validate /tmp/steamcmd-calls)"
-check "the log names the refused build" "1" "$(grep -c 'refused the manifest of the installed build 200' /tmp/entry4.log)"
-check "and nothing is left aside" "1" "$(status test -e "${acf}.denied")"
+check "the log names the refused build" "1" "$(grep -c 'Steam refused the manifest of build 200' /tmp/entry4.log)"
+check "and nothing is left aside" "1" "$(status test -e "${acf}.pre-fresh")"
 # Steam refuses and the update then fails for another reason: the install keeps its appmanifest.
-rm -f "${srv}/flux-depotcache"/*
+rm -f "${srv}/flux-steam/depotcache"/*
 echo 400 >/tmp/standin-build
 mv /usr/local/bin/steamcmd /usr/local/bin/steamcmd.real
 cat >/usr/local/bin/steamcmd <<'STUB'
@@ -242,6 +242,10 @@ chmod +x /usr/local/bin/steamcmd
 start_once /tmp/entry5.log
 check "a failed update keeps the install's appmanifest" "300" "$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}")"
 check "and the server starts on it" "1" "$(grep -c 'starting the build already installed' /tmp/entry5.log)"
+# A container stopped in the middle of that install: the next start puts the old build's record back.
+mv "${acf}" "${acf}.pre-fresh"
+start_once /tmp/entry6.log
+check "a stop during the install over the top keeps the build's record" "300" "$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}")"
 mv -f /usr/local/bin/steamcmd.real /usr/local/bin/steamcmd
 
 # --- flux.log is local; the banner ----------------------------------------------------------------

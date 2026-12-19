@@ -58,9 +58,10 @@ A real-game test needs the install volume (3 GB): see README "Measured" for the 
   is always 0, so `passworded` comes from our settings). Readiness = A2S answering (about 8 s on 3 cores).
 - **SteamCMD "Missing configuration"** on the first `app_update` of a fresh SteamCMD: retried at once, without validate.
 - **Steam refuses an anonymous login the manifest of any build but the public one**, and SteamCMD needs the installed
-  build's manifest to update from it. So SteamCMD's `depotcache` is a link to `$FLUX_SERVER_DIR/flux-depotcache` (it
-  lives as long as the install it describes), and a refusal in `logs/content_log.txt` sets the `appmanifest` aside for
-  the next attempt. `validate` does not help: it starts from the same manifest.
+  build's manifest to update from it. So SteamCMD's `depotcache` is a link to `$FLUX_SERVER_DIR/flux-steam/depotcache` (it
+  lives as long as the install it describes). An update that still ends `state is 0x6` is retried once as a new install
+  over the files (the `appmanifest` kept as `.pre-fresh`, put back if it does not finish), as in icarus-server-flux.
+  `validate` does not help: it starts from the same manifest.
 - **Ports bind exactly as asked** (7777 and 27015 on game 1.4.0; the "7777 binds 7779" report of the AUR
   package did not reproduce). Public ports must avoid FluxOS's banned list (16100-16299 etc.).
 - **Empty env = unset.** Flux stops a container with Docker's default 10 seconds.
