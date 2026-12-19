@@ -153,6 +153,7 @@ so they are the first thing to check with a real group.
 
 ## Versions
 
+- 1.1.2 (2026-12-19): a stop during the Steam download is a stop (state "stopped", exit 0), not a crash (exit 42).
 - 1.1.1 (2026-12-19): game updates install again. SteamCMD's depotcache is on the install volume
   (`flux-steam/depotcache`), so a new container still has the installed build's manifest. An install whose update ends
   `state is 0x6` (Steam refuses an old build's manifest to an anonymous login) is updated once as a new install over its

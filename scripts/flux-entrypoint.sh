@@ -168,7 +168,7 @@ update_server() {
   # The install over the top did not finish: put the old build's record back, so the update
   # watcher still knows which build is running.
   [ "${fresh}" = "1" ] && [ -f "${acf}.pre-fresh" ] && cp -f "${acf}.pre-fresh" "${acf}"
-  [ "${terminating}" = "1" ] && return 1
+  [ "${terminating}" = "1" ] && return 2
   if [ -f "${s}/${FLUX_GAME_EXE}" ]; then
     flux_log "WARN could not update from Steam; starting the build already installed"
     return 0
@@ -318,7 +318,8 @@ start_generation() {
   # A state left by the container that was here before (a kill, a node reboot) is stale from now on.
   abiotic state updating "Preparing the server"
 
-  update_server || return 1
+  update_server
+  case $? in 0) ;; 2) return 2 ;; *) return 1 ;; esac
   while IFS= read -r line; do flux_log "${line#\# }"; done < <(abiotic update-check 2>&1)
   [ "${terminating}" = "1" ] && return 2
   # A restore the panel asked for, before anything reads the server's files.
