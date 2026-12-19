@@ -51,10 +51,23 @@ for a in "$@"; do [ "${prev:-}" = "+force_install_dir" ] && dir="$a"; prev="$a";
 echo "$*" >>/tmp/steamcmd-calls
 [ -n "${dir}" ] || exit 0
 if [ ! -f /tmp/.first-failed ]; then touch /tmp/.first-failed; echo "ERROR! Failed to install app '2857200' (Missing configuration)"; exit 8; fi
-mkdir -p "${dir}/steamapps" "${dir}/AbioticFactor/Binaries/Win64"
+# Like SteamCMD: an installed build is updated from its manifest in the depot cache; without it the
+# manifest is asked of Steam, which refuses any build but the public one (/tmp/standin-build).
+acf="${dir}/steamapps/appmanifest_2857200.acf"
+steam="${HOME}/.local/share/Steam"
+public="$(cat /tmp/standin-build 2>/dev/null || echo 100)"
+installed="$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}" 2>/dev/null)"
+if [ -n "${installed}" ] && [ "${installed}" != "${public}" ] && [ ! -f "${steam}/depotcache/2857201_${installed}.manifest" ]; then
+  mkdir -p "${steam}/logs"
+  echo "[now] CDepotDownloadMgr::BYldRequestDepotManifest(App: 2857200, Depot: 2857201, Manifest: ${installed}, branch: ): Failed to get manifest request code, 'Access Denied'" >>"${steam}/logs/content_log.txt"
+  echo "Error! App '2857200' state is 0x6 after update job."
+  exit 8
+fi
+mkdir -p "${dir}/steamapps" "${dir}/AbioticFactor/Binaries/Win64" "${steam}/depotcache"
 : >"${dir}/AbioticFactor/Binaries/Win64/AbioticFactorServer-Win64-Shipping.exe"
-printf '"AppState"\n{\n\t"buildid"\t\t"100"\n}\n' >"${dir}/steamapps/appmanifest_2857200.acf"
-if [ -f /tmp/.installed ]; then echo "Success! App '2857200' already up to date."; else touch /tmp/.installed; echo "Success! App '2857200' fully installed."; fi
+printf '"AppState"\n{\n\t"buildid"\t\t"%s"\n}\n' "${public}" >"${acf}"
+: >"${steam}/depotcache/2857201_${public}.manifest"
+if [ "${installed}" = "${public}" ]; then echo "Success! App '2857200' already up to date."; else echo "Success! App '2857200' fully installed."; fi
 STUB
 cat >/opt/standin/AbioticFactorServer-Win64-Shipping.exe <<'GAME'
 #!/usr/bin/env python3
@@ -185,6 +198,51 @@ check "that names the variable" "1" "$(grep -c 'ABIOTIC_GAME_PORT=80' ${data}/fl
 check "and keeps the supervisor alive" "0" "$(status kill -0 ${entry2})"
 kill -TERM "${entry2}"
 check "a stop ends it" "0" "$(status wait_for '! kill -0 ${entry2} 2>/dev/null' 10)"
+
+# --- Steam updates: the depot cache lives on the install volume ----------------------------------
+# One container start: until the server runs, then a stop. $1 = the log.
+start_once() {
+  /opt/flux/flux-entrypoint.sh >"$1" 2>&1 &
+  local pid=$!
+  wait_for 'grep -q "server is up" '"$1" 40
+  kill -TERM "${pid}"
+  wait_for '! kill -0 '"${pid}"' 2>/dev/null' 20
+}
+acf="${srv}/steamapps/appmanifest_2857200.acf"
+check "SteamCMD's depot cache is on the install volume" "${srv}/flux-depotcache" "$(readlink "${HOME}/.local/share/Steam/depotcache")"
+check "with the installed build's manifest" "0" "$(status test -f "${srv}/flux-depotcache/2857201_100.manifest")"
+# A new container (SteamCMD's own folder starts empty) and a new build on Steam.
+rm -rf "${HOME}/.local/share/Steam/depotcache"
+echo 200 >/tmp/standin-build
+: >/tmp/steamcmd-calls
+start_once /tmp/entry3.log
+check "a new container updates from the kept cache" "200" "$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}")"
+check "in one SteamCMD call" "1" "$(wc -l </tmp/steamcmd-calls)"
+# An install whose cache is gone: Steam refuses its manifest, and the update goes on without it.
+rm -f "${srv}/flux-depotcache"/*
+echo 300 >/tmp/standin-build
+: >/tmp/steamcmd-calls
+start_once /tmp/entry4.log
+check "an install without its cached manifest still updates" "300" "$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}")"
+check "on the second call" "2" "$(wc -l </tmp/steamcmd-calls)"
+check "which does not validate" "0" "$(grep -c validate /tmp/steamcmd-calls)"
+check "the log names the refused build" "1" "$(grep -c 'refused the manifest of the installed build 200' /tmp/entry4.log)"
+check "and nothing is left aside" "1" "$(status test -e "${acf}.denied")"
+# Steam refuses and the update then fails for another reason: the install keeps its appmanifest.
+rm -f "${srv}/flux-depotcache"/*
+echo 400 >/tmp/standin-build
+mv /usr/local/bin/steamcmd /usr/local/bin/steamcmd.real
+cat >/usr/local/bin/steamcmd <<'STUB'
+#!/bin/bash
+for a in "$@"; do [ "${prev:-}" = "+force_install_dir" ] && dir="$a"; prev="$a"; done
+[ -n "${dir:-}" ] && [ ! -f "${dir}/steamapps/appmanifest_2857200.acf" ] && { echo "Error! App '2857200' state is 0x202 after update job."; exit 8; }
+exec /usr/local/bin/steamcmd.real "$@"
+STUB
+chmod +x /usr/local/bin/steamcmd
+start_once /tmp/entry5.log
+check "a failed update keeps the install's appmanifest" "300" "$(awk -F'"' '$2 == "buildid" { print $4 }' "${acf}")"
+check "and the server starts on it" "1" "$(grep -c 'starting the build already installed' /tmp/entry5.log)"
+mv -f /usr/local/bin/steamcmd.real /usr/local/bin/steamcmd
 
 # --- flux.log is local; the banner ----------------------------------------------------------------
 check "flux.log is on the install volume" "0" "$(status test -s "${srv}/flux-logs/flux.log")"
